@@ -3,13 +3,16 @@ import tempfile
 import unittest
 from argparse import Namespace
 from pathlib import Path
+from unittest.mock import patch
 
 from scripts.cache_event_images import (
     cache_event_images,
     find_og_image,
     image_stem,
+    load_deployed_events,
     render_image,
 )
+from scripts.generate_archive_index import ArchiveError
 
 try:
     from PIL import Image
@@ -90,6 +93,39 @@ class CacheEventImagesTest(unittest.TestCase):
             f"https://owner.github.io/archive/assets/events/{filename}",
         )
         self.assertEqual((output_assets / filename).read_bytes(), b"cached-jpeg")
+
+    def test_invalid_deployed_index_falls_back_to_empty_events(self):
+        with patch(
+            "scripts.cache_event_images.request_bytes",
+            return_value=(b"[]", "https://owner.github.io/archive/index.json"),
+        ):
+            self.assertEqual(
+                load_deployed_events("https://owner.github.io/archive", timeout=1),
+                {},
+            )
+
+    def test_rejects_invalid_local_index_shape(self):
+        root = Path(tempfile.mkdtemp())
+        index_path = root / "public/index.json"
+        index_path.parent.mkdir(parents=True)
+        index_path.write_text("[]", encoding="utf-8")
+        config_path = root / "archive.yaml"
+        config_path.write_text(
+            "pages_url: https://owner.github.io/archive\n", encoding="utf-8"
+        )
+
+        with self.assertRaisesRegex(ArchiveError, "archive index root must be an object"):
+            cache_event_images(
+                Namespace(
+                    index=index_path,
+                    config=config_path,
+                    cache=root / "cache",
+                    output_assets=root / "public/assets/events",
+                    pages_base_url=None,
+                    timeout=1,
+                    delay=0,
+                )
+            )
 
     @unittest.skipUnless(PILLOW_AVAILABLE, "Pillow is not installed")
     def test_resizes_to_640px_and_preserves_common_image_formats(self):

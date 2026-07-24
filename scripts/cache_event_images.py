@@ -38,6 +38,16 @@ FORMAT_EXTENSIONS = {
 }
 
 
+def processing_fingerprint() -> str:
+    hasher = hashlib.sha256()
+    for path in (Path(__file__), Path(__file__).parent.parent / "requirements-image.txt"):
+        hasher.update(path.read_bytes())
+    return hasher.hexdigest()[:12]
+
+
+PROCESSING_FINGERPRINT = processing_fingerprint()
+
+
 class OgImageParser(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
@@ -154,7 +164,8 @@ def render_image(image_bytes: bytes, destination_stem: Path) -> Path:
 
 
 def image_stem(event_url: str) -> str:
-    return hashlib.sha256(event_url.encode("utf-8")).hexdigest()[:24]
+    event_digest = hashlib.sha256(event_url.encode("utf-8")).hexdigest()[:24]
+    return f"{event_digest}-{PROCESSING_FINGERPRINT}"
 
 
 def fetch_and_render(
@@ -185,6 +196,17 @@ def load_manifest(path: Path) -> dict[str, Any]:
     return manifest
 
 
+def validate_index_events(index: Any, label: str) -> list[dict[str, Any]]:
+    if not isinstance(index, dict):
+        raise ArchiveError(f"{label} root must be an object")
+    events = index.get("events")
+    if not isinstance(events, list):
+        raise ArchiveError(f"{label}.events must be an array")
+    if not all(isinstance(event, dict) for event in events):
+        raise ArchiveError(f"{label}.events must contain only objects")
+    return events
+
+
 def load_deployed_events(pages_base_url: str, timeout: float) -> dict[str, Any]:
     try:
         data, _ = request_bytes(
@@ -194,10 +216,11 @@ def load_deployed_events(pages_base_url: str, timeout: float) -> dict[str, Any]:
             timeout,
         )
         index = json.loads(data)
+        events = validate_index_events(index, "deployed archive index")
         return {
             event["uid"]: event
-            for event in index.get("events", [])
-            if isinstance(event, dict) and event.get("uid")
+            for event in events
+            if isinstance(event.get("uid"), str) and event["uid"]
         }
     except (
         ArchiveError,
@@ -231,6 +254,7 @@ def deployed_filename(
 
 def cache_event_images(args: argparse.Namespace) -> dict[str, int]:
     index = json.loads(args.index.read_text(encoding="utf-8"))
+    events = validate_index_events(index, "archive index")
     config = load_config(args.config)
     pages_base_url = (args.pages_base_url or config.get("pages_url") or "").rstrip("/")
     validate_http_url(pages_base_url, "Pages base URL")
@@ -246,7 +270,7 @@ def cache_event_images(args: argparse.Namespace) -> dict[str, int]:
     referenced_filenames: set[str] = set()
     deployed_events: dict[str, Any] | None = None
 
-    for event in index.get("events", []):
+    for event in events:
         uid = event["uid"]
         event_url = str(event["event_url"])
         cached = cached_events.get(uid)
