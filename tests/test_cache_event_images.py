@@ -8,6 +8,7 @@ from urllib.request import Request
 
 from scripts.cache_event_images import (
     cache_event_images,
+    encode_http_url,
     find_og_image,
     image_stem,
     load_deployed_events,
@@ -183,6 +184,24 @@ class CacheEventImagesTest(unittest.TestCase):
                 {},
                 "http://127.0.0.1/internal",
             )
+
+    def test_encodes_non_ascii_image_url_without_double_encoding(self):
+        url = (
+            "https://web.archive.org/web/20211024073139im_/"
+            "http://yama-web.com/uploads/名称未設定-4.jpg"
+            "?label=山梨&existing=already%20encoded"
+        )
+
+        encoded = encode_http_url(url, "OGP image URL")
+
+        self.assertEqual(
+            encoded,
+            "https://web.archive.org/web/20211024073139im_/"
+            "http://yama-web.com/uploads/"
+            "%E5%90%8D%E7%A7%B0%E6%9C%AA%E8%A8%AD%E5%AE%9A-4.jpg"
+            "?label=%E5%B1%B1%E6%A2%A8&existing=already%20encoded",
+        )
+        self.assertTrue(encoded.isascii())
 
     def test_ignores_corrupted_cache_manifest(self):
         root = Path(tempfile.mkdtemp())
