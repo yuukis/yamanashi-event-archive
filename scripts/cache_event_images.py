@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import ipaddress
 import json
 import shutil
 import sys
@@ -14,7 +15,7 @@ from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin, urlparse
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 try:
     from generate_archive_index import ArchiveError, load_config
@@ -74,6 +75,34 @@ def validate_http_url(url: str, label: str) -> None:
     parsed = urlparse(url)
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         raise ArchiveError(f"{label} must be an absolute HTTP(S) URL: {url}")
+    hostname = parsed.hostname
+    if hostname is None:
+        raise ArchiveError(f"{label} must include a hostname: {url}")
+    normalized_hostname = hostname.rstrip(".").lower()
+    if normalized_hostname == "localhost" or normalized_hostname.endswith(
+        ".localhost"
+    ):
+        raise ArchiveError(f"{label} must not target localhost: {url}")
+    try:
+        address = ipaddress.ip_address(normalized_hostname)
+    except ValueError:
+        address = None
+    if address is not None and not address.is_global:
+        raise ArchiveError(f"{label} must not target a non-global IP address: {url}")
+
+
+class SafeRedirectHandler(HTTPRedirectHandler):
+    def redirect_request(
+        self,
+        req: Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> Request | None:
+        validate_http_url(newurl, "redirect URL")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def read_limited(response: Any, maximum: int, label: str) -> bytes:
@@ -99,7 +128,8 @@ def request_bytes(url: str, maximum: int, label: str, timeout: float) -> tuple[b
             "Accept": "text/html,application/xhtml+xml,image/*;q=0.9,*/*;q=0.1",
         },
     )
-    with urlopen(request, timeout=timeout) as response:
+    opener = build_opener(SafeRedirectHandler())
+    with opener.open(request, timeout=timeout) as response:
         final_url = response.geturl()
         validate_http_url(final_url, f"redirected {label}")
         return read_limited(response, maximum, label), final_url
@@ -188,16 +218,27 @@ def fetch_and_render(
 
 
 def load_manifest(path: Path) -> dict[str, Any]:
+    empty_manifest = {"version": MANIFEST_VERSION, "events": {}}
     if not path.exists():
-        return {"version": MANIFEST_VERSION, "events": {}}
+        return empty_manifest
     try:
         manifest = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
-        raise ArchiveError(f"could not read image cache manifest {path}: {exc}") from exc
-    if manifest.get("version") != MANIFEST_VERSION or not isinstance(
-        manifest.get("events"), dict
+        print(
+            f"warning: ignoring unreadable image cache manifest {path}: {exc}",
+            file=sys.stderr,
+        )
+        return empty_manifest
+    if (
+        not isinstance(manifest, dict)
+        or manifest.get("version") != MANIFEST_VERSION
+        or not isinstance(manifest.get("events"), dict)
     ):
-        raise ArchiveError(f"unsupported image cache manifest: {path}")
+        print(
+            f"warning: ignoring unsupported image cache manifest {path}",
+            file=sys.stderr,
+        )
+        return empty_manifest
     return manifest
 
 

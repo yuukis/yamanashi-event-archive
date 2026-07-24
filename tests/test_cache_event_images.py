@@ -4,14 +4,18 @@ import unittest
 from argparse import Namespace
 from pathlib import Path
 from unittest.mock import patch
+from urllib.request import Request
 
 from scripts.cache_event_images import (
     cache_event_images,
     find_og_image,
     image_stem,
     load_deployed_events,
+    load_manifest,
     processing_fingerprint,
     render_image,
+    SafeRedirectHandler,
+    validate_http_url,
     validate_index_events,
 )
 from scripts.generate_archive_index import ArchiveError
@@ -149,6 +153,47 @@ class CacheEventImagesTest(unittest.TestCase):
                     processing_fingerprint()
         finally:
             processing_fingerprint.cache_clear()
+
+    def test_rejects_local_and_non_global_ip_urls(self):
+        rejected_urls = [
+            "http://localhost/event",
+            "http://images.localhost/event.png",
+            "http://127.0.0.1/event",
+            "http://10.0.0.1/event",
+            "http://169.254.169.254/latest/meta-data",
+            "http://[::1]/event",
+        ]
+
+        for url in rejected_urls:
+            with self.subTest(url=url):
+                with self.assertRaises(ArchiveError):
+                    validate_http_url(url, "test URL")
+
+        validate_http_url("https://example.com/event", "test URL")
+        validate_http_url("https://8.8.8.8/event", "test URL")
+
+    def test_rejects_non_global_redirect_before_following(self):
+        handler = SafeRedirectHandler()
+        with self.assertRaisesRegex(ArchiveError, "redirect URL must not target"):
+            handler.redirect_request(
+                Request("https://example.com/event"),
+                None,
+                302,
+                "Found",
+                {},
+                "http://127.0.0.1/internal",
+            )
+
+    def test_ignores_corrupted_cache_manifest(self):
+        root = Path(tempfile.mkdtemp())
+        manifest_path = root / "manifest.json"
+        manifest_path.write_text("{invalid", encoding="utf-8")
+
+        with patch("sys.stderr") as stderr:
+            manifest = load_manifest(manifest_path)
+
+        self.assertEqual(manifest, {"version": 1, "events": {}})
+        self.assertTrue(stderr.write.called)
 
     @unittest.skipUnless(PILLOW_AVAILABLE, "Pillow is not installed")
     def test_resizes_to_640px_and_preserves_common_image_formats(self):
