@@ -378,9 +378,22 @@ def fetch_into_cache(
         staged_path.replace(cached_path)
         return source_image_url, cached_path
     finally:
-        if staging_directory.exists():
-            for path in staging_directory.glob(f"{image_name}.*"):
-                path.unlink()
+        try:
+            staged_paths = list(staging_directory.glob(f"{image_name}.*"))
+        except OSError as exc:
+            print(
+                f"warning: could not inspect image staging directory: {exc}",
+                file=sys.stderr,
+            )
+        else:
+            for path in staged_paths:
+                try:
+                    path.unlink()
+                except OSError as exc:
+                    print(
+                        f"warning: could not remove staged image {path}: {exc}",
+                        file=sys.stderr,
+                    )
 
 
 def cache_event_images(args: argparse.Namespace) -> dict[str, int]:
@@ -407,7 +420,13 @@ def cache_event_images(args: argparse.Namespace) -> dict[str, int]:
     output_assets = args.output_assets
     output_assets.mkdir(parents=True, exist_ok=True)
 
-    counts = {"cached": 0, "restored": 0, "fetched": 0, "failed": 0}
+    counts = {
+        "cached": 0,
+        "restored": 0,
+        "fetched": 0,
+        "failed": 0,
+        "missing": 0,
+    }
     referenced_filenames: set[str] = set()
     deployed_events: dict[str, Any] | None = None
 
@@ -492,6 +511,13 @@ def cache_event_images(args: argparse.Namespace) -> dict[str, int]:
                 print(f"warning: {uid}: {exc}{suffix}", file=sys.stderr)
 
         if entry is None:
+            if fetch_uids is not None and not should_fetch:
+                counts["missing"] += 1
+                print(
+                    f"warning: {uid}: no cached or deployed image; "
+                    "source fetch skipped because UID was not targeted",
+                    file=sys.stderr,
+                )
             event["image_url"] = None
             continue
 
@@ -568,7 +594,7 @@ def main() -> int:
         "Event images: "
         f"{counts['cached']} cached, {counts['restored']} restored from Pages, "
         f"{counts['fetched']} fetched, "
-        f"{counts['failed']} failed"
+        f"{counts['failed']} failed, {counts['missing']} missing outside target"
     )
     return 1 if args.fail_on_error and counts["failed"] else 0
 

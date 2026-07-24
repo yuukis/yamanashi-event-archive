@@ -2,6 +2,7 @@ import json
 import tempfile
 import unittest
 from argparse import Namespace
+from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 from urllib.request import Request
@@ -9,6 +10,7 @@ from urllib.request import Request
 from scripts.cache_event_images import (
     cache_event_images,
     encode_http_url,
+    fetch_into_cache,
     find_og_image,
     image_stem,
     load_deployed_events,
@@ -94,7 +96,14 @@ class CacheEventImagesTest(unittest.TestCase):
 
         index = json.loads(index_path.read_text(encoding="utf-8"))
         self.assertEqual(
-            counts, {"cached": 1, "restored": 0, "fetched": 0, "failed": 0}
+            counts,
+            {
+                "cached": 1,
+                "restored": 0,
+                "fetched": 0,
+                "failed": 0,
+                "missing": 0,
+            },
         )
         self.assertEqual(
             index["events"][0]["image_url"],
@@ -142,6 +151,44 @@ class CacheEventImagesTest(unittest.TestCase):
                     fetch_uids="missing@example",
                 )
             )
+
+    def test_staging_cleanup_failure_does_not_fail_fetch(self):
+        root = Path(tempfile.mkdtemp())
+        cache_assets = root / "cache/assets"
+        event_url = "https://example.com/events/target"
+
+        def fake_fetch(
+            requested_url: str, destination_stem: Path, timeout: float
+        ) -> tuple[str, Path]:
+            self.assertEqual(requested_url, event_url)
+            destination_stem.parent.mkdir(parents=True)
+            staged_path = destination_stem.with_suffix(".webp")
+            staged_path.write_bytes(b"new-image")
+            destination_stem.with_suffix(".png").write_bytes(b"stale-image")
+            return "https://example.com/target.webp", staged_path
+
+        original_unlink = Path.unlink
+
+        def fail_staging_cleanup(path: Path, *args, **kwargs):
+            if path.parent.name == ".staging":
+                raise OSError("read-only staging directory")
+            return original_unlink(path, *args, **kwargs)
+
+        with (
+            patch(
+                "scripts.cache_event_images.fetch_and_render",
+                side_effect=fake_fetch,
+            ),
+            patch.object(Path, "unlink", new=fail_staging_cleanup),
+            patch("sys.stderr", new_callable=StringIO) as stderr,
+        ):
+            source_url, cached_path = fetch_into_cache(
+                event_url, cache_assets, timeout=1
+            )
+
+        self.assertEqual(source_url, "https://example.com/target.webp")
+        self.assertEqual(cached_path.read_bytes(), b"new-image")
+        self.assertIn("could not remove staged image", stderr.getvalue())
 
     def test_refetches_only_targeted_uid_and_reuses_other_cache(self):
         root = Path(tempfile.mkdtemp())
@@ -223,7 +270,14 @@ class CacheEventImagesTest(unittest.TestCase):
         index = json.loads(index_path.read_text(encoding="utf-8"))
         self.assertEqual(fetch.call_count, 1)
         self.assertEqual(
-            counts, {"cached": 1, "restored": 0, "fetched": 1, "failed": 0}
+            counts,
+            {
+                "cached": 1,
+                "restored": 0,
+                "fetched": 1,
+                "failed": 0,
+                "missing": 0,
+            },
         )
         self.assertTrue(index["events"][0]["image_url"].endswith(".webp"))
         self.assertTrue(index["events"][1]["image_url"].endswith(".png"))
@@ -290,10 +344,93 @@ class CacheEventImagesTest(unittest.TestCase):
 
         index = json.loads(index_path.read_text(encoding="utf-8"))
         self.assertEqual(
-            counts, {"cached": 1, "restored": 0, "fetched": 0, "failed": 1}
+            counts,
+            {
+                "cached": 1,
+                "restored": 0,
+                "fetched": 0,
+                "failed": 1,
+                "missing": 0,
+            },
         )
         self.assertTrue(index["events"][0]["image_url"].endswith(filename))
         self.assertEqual((output_assets / filename).read_bytes(), b"existing")
+
+    def test_reports_non_targeted_event_without_reusable_image_as_missing(self):
+        root = Path(tempfile.mkdtemp())
+        index_path = root / "public/index.json"
+        index_path.parent.mkdir(parents=True)
+        config_path = root / "archive.yaml"
+        config_path.write_text(
+            "pages_url: https://owner.github.io/archive\n", encoding="utf-8"
+        )
+        target_uid = "target-2026-01-01-001@example"
+        other_uid = "other-2026-01-01-001@example"
+        target_url = "https://example.com/events/target"
+        index_path.write_text(
+            json.dumps(
+                {
+                    "events": [
+                        {"uid": target_uid, "event_url": target_url},
+                        {
+                            "uid": other_uid,
+                            "event_url": "https://example.com/events/other",
+                        },
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        def fake_fetch(
+            requested_url: str, destination_stem: Path, timeout: float
+        ) -> tuple[str, Path]:
+            self.assertEqual(requested_url, target_url)
+            destination_stem.parent.mkdir(parents=True)
+            destination = destination_stem.with_suffix(".png")
+            destination.write_bytes(b"target-image")
+            return "https://example.com/target.png", destination
+
+        with (
+            patch(
+                "scripts.cache_event_images.load_deployed_events",
+                return_value={},
+            ),
+            patch(
+                "scripts.cache_event_images.fetch_and_render",
+                side_effect=fake_fetch,
+            ) as fetch,
+            patch("sys.stderr", new_callable=StringIO) as stderr,
+        ):
+            counts = cache_event_images(
+                Namespace(
+                    index=index_path,
+                    config=config_path,
+                    cache=root / "cache",
+                    output_assets=root / "public/assets/events",
+                    pages_base_url=None,
+                    timeout=1,
+                    delay=0,
+                    fetch_uids=target_uid,
+                )
+            )
+
+        index = json.loads(index_path.read_text(encoding="utf-8"))
+        self.assertEqual(fetch.call_count, 1)
+        self.assertEqual(
+            counts,
+            {
+                "cached": 0,
+                "restored": 0,
+                "fetched": 1,
+                "failed": 0,
+                "missing": 1,
+            },
+        )
+        self.assertIsNotNone(index["events"][0]["image_url"])
+        self.assertIsNone(index["events"][1]["image_url"])
+        self.assertIn(other_uid, stderr.getvalue())
+        self.assertIn("source fetch skipped", stderr.getvalue())
 
     def test_invalid_deployed_index_falls_back_to_empty_events(self):
         with patch(
