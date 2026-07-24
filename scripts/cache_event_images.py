@@ -351,9 +351,64 @@ def deployed_filename(
     return filename
 
 
+def parse_fetch_uids(raw: str | None) -> set[str] | None:
+    if raw is None or not raw.strip():
+        return None
+    return {
+        uid
+        for value in raw.replace(",", " ").split()
+        if (uid := value.strip())
+    }
+
+
+def fetch_into_cache(
+    event_url: str,
+    cache_assets: Path,
+    timeout: float,
+) -> tuple[str, Path]:
+    image_name = image_stem(event_url)
+    staging_directory = cache_assets / ".staging"
+    staging_stem = staging_directory / image_name
+    try:
+        source_image_url, staged_path = fetch_and_render(
+            event_url, staging_stem, timeout
+        )
+        cached_path = cache_assets / staged_path.name
+        cached_path.parent.mkdir(parents=True, exist_ok=True)
+        staged_path.replace(cached_path)
+        return source_image_url, cached_path
+    finally:
+        try:
+            staged_paths = list(staging_directory.glob(f"{image_name}.*"))
+        except OSError as exc:
+            print(
+                f"warning: could not inspect image staging directory: {exc}",
+                file=sys.stderr,
+            )
+        else:
+            for path in staged_paths:
+                try:
+                    path.unlink()
+                except OSError as exc:
+                    print(
+                        f"warning: could not remove staged image {path}: {exc}",
+                        file=sys.stderr,
+                    )
+
+
 def cache_event_images(args: argparse.Namespace) -> dict[str, int]:
     index = json.loads(args.index.read_text(encoding="utf-8"))
     events = validate_index_events(index, "archive index")
+    fetch_uids = parse_fetch_uids(getattr(args, "fetch_uids", None))
+    if fetch_uids is not None:
+        known_uids = {event["uid"] for event in events}
+        unknown_uids = sorted(fetch_uids - known_uids)
+        if unknown_uids:
+            raise ArchiveError(
+                "unknown --fetch-uids: " + ", ".join(unknown_uids)
+            )
+        print(f"Targeted image refetch: {len(fetch_uids)} events")
+
     config = load_config(args.config)
     pages_base_url = (args.pages_base_url or config.get("pages_url") or "").rstrip("/")
     validate_http_url(pages_base_url, "Pages base URL")
@@ -365,7 +420,13 @@ def cache_event_images(args: argparse.Namespace) -> dict[str, int]:
     output_assets = args.output_assets
     output_assets.mkdir(parents=True, exist_ok=True)
 
-    counts = {"cached": 0, "restored": 0, "fetched": 0, "failed": 0}
+    counts = {
+        "cached": 0,
+        "restored": 0,
+        "fetched": 0,
+        "failed": 0,
+        "missing": 0,
+    }
     referenced_filenames: set[str] = set()
     deployed_events: dict[str, Any] | None = None
 
@@ -374,6 +435,7 @@ def cache_event_images(args: argparse.Namespace) -> dict[str, int]:
         event_url = str(event["event_url"])
         cached = cached_events.get(uid)
         entry: dict[str, str] | None = None
+        entry_origin: str | None = None
         fetched_this_event = False
         filename = cached.get("filename") if isinstance(cached, dict) else None
         cached_path = cache_assets / filename if isinstance(filename, str) else None
@@ -389,8 +451,9 @@ def cache_event_images(args: argparse.Namespace) -> dict[str, int]:
             and cached_path.is_file()
         ):
             entry = cached
-            counts["cached"] += 1
-        else:
+            entry_origin = "cached"
+
+        if entry is None:
             if deployed_events is None:
                 deployed_events = load_deployed_events(pages_base_url, args.timeout)
             filename = deployed_filename(
@@ -410,37 +473,56 @@ def cache_event_images(args: argparse.Namespace) -> dict[str, int]:
                     "event_url": event_url,
                     "filename": filename,
                 }
-                counts["restored"] += 1
+                entry_origin = "restored"
             except (ArchiveError, HTTPError, URLError, TimeoutError, OSError):
-                try:
-                    source_image_url, cached_path = fetch_and_render(
-                        event_url,
-                        cache_assets / image_stem(event_url),
-                        args.timeout,
-                    )
-                    filename = cached_path.name
-                    entry = {
-                        "event_url": event_url,
-                        "filename": filename,
-                        "source_image_url": source_image_url,
-                    }
-                    counts["fetched"] += 1
-                    fetched_this_event = True
-                except (
-                    ArchiveError,
-                    HTTPError,
-                    URLError,
-                    TimeoutError,
-                    OSError,
-                    UnicodeError,
-                ) as exc:
-                    counts["failed"] += 1
-                    print(f"warning: {uid}: {exc}", file=sys.stderr)
+                pass
+
+        if fetch_uids is None:
+            should_fetch = entry is None
+        else:
+            should_fetch = uid in fetch_uids
+
+        if should_fetch:
+            try:
+                source_image_url, fetched_path = fetch_into_cache(
+                    event_url,
+                    cache_assets,
+                    args.timeout,
+                )
+                cached_path = fetched_path
+                filename = fetched_path.name
+                entry = {
+                    "event_url": event_url,
+                    "filename": filename,
+                    "source_image_url": source_image_url,
+                }
+                entry_origin = "fetched"
+                fetched_this_event = True
+            except (
+                ArchiveError,
+                HTTPError,
+                URLError,
+                TimeoutError,
+                OSError,
+                UnicodeError,
+            ) as exc:
+                counts["failed"] += 1
+                suffix = " (keeping existing image)" if entry is not None else ""
+                print(f"warning: {uid}: {exc}{suffix}", file=sys.stderr)
 
         if entry is None:
+            if fetch_uids is not None and not should_fetch:
+                counts["missing"] += 1
+                print(
+                    f"warning: {uid}: no cached or deployed image; "
+                    "source fetch skipped because UID was not targeted",
+                    file=sys.stderr,
+                )
             event["image_url"] = None
             continue
 
+        assert entry_origin is not None
+        counts[entry_origin] += 1
         next_events[uid] = entry
         assert isinstance(filename, str)
         assert cached_path is not None
@@ -486,6 +568,13 @@ def main() -> int:
     parser.add_argument("--pages-base-url")
     parser.add_argument("--timeout", type=float, default=20)
     parser.add_argument("--delay", type=float, default=0)
+    parser.add_argument(
+        "--fetch-uids",
+        help=(
+            "Comma-, space-, or newline-separated event UIDs to refetch. "
+            "Other events only reuse cached or deployed images."
+        ),
+    )
     parser.add_argument("--fail-on-error", action="store_true")
     args = parser.parse_args()
 
@@ -505,7 +594,7 @@ def main() -> int:
         "Event images: "
         f"{counts['cached']} cached, {counts['restored']} restored from Pages, "
         f"{counts['fetched']} fetched, "
-        f"{counts['failed']} failed"
+        f"{counts['failed']} failed, {counts['missing']} missing outside target"
     )
     return 1 if args.fail_on_error and counts["failed"] else 0
 
