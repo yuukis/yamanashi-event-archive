@@ -10,7 +10,9 @@ from scripts.cache_event_images import (
     find_og_image,
     image_stem,
     load_deployed_events,
+    processing_fingerprint,
     render_image,
+    validate_index_events,
 )
 from scripts.generate_archive_index import ArchiveError
 
@@ -126,6 +128,27 @@ class CacheEventImagesTest(unittest.TestCase):
                     delay=0,
                 )
             )
+
+    def test_rejects_event_without_required_fields(self):
+        with self.assertRaisesRegex(
+            ArchiveError,
+            r"archive index\.events\[0\]\.uid must be a non-empty string",
+        ):
+            validate_index_events(
+                {"events": [{"event_url": "https://example.com/events/1"}]},
+                "archive index",
+            )
+
+    def test_reports_processing_dependency_read_error(self):
+        processing_fingerprint.cache_clear()
+        try:
+            with patch.object(Path, "read_bytes", side_effect=OSError("denied")):
+                with self.assertRaisesRegex(
+                    ArchiveError, "could not read image processing dependency"
+                ):
+                    processing_fingerprint()
+        finally:
+            processing_fingerprint.cache_clear()
 
     @unittest.skipUnless(PILLOW_AVAILABLE, "Pillow is not installed")
     def test_resizes_to_640px_and_preserves_common_image_formats(self):

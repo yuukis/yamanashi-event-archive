@@ -7,6 +7,7 @@ import json
 import shutil
 import sys
 import time
+from functools import cache
 from html.parser import HTMLParser
 from io import BytesIO
 from pathlib import Path
@@ -38,14 +39,18 @@ FORMAT_EXTENSIONS = {
 }
 
 
+@cache
 def processing_fingerprint() -> str:
     hasher = hashlib.sha256()
-    for path in (Path(__file__), Path(__file__).parent.parent / "requirements-image.txt"):
-        hasher.update(path.read_bytes())
+    paths = (Path(__file__), Path(__file__).parent.parent / "requirements-image.txt")
+    for path in paths:
+        try:
+            hasher.update(path.read_bytes())
+        except OSError as exc:
+            raise ArchiveError(
+                f"could not read image processing dependency {path}: {exc}"
+            ) from exc
     return hasher.hexdigest()[:12]
-
-
-PROCESSING_FINGERPRINT = processing_fingerprint()
 
 
 class OgImageParser(HTMLParser):
@@ -165,7 +170,7 @@ def render_image(image_bytes: bytes, destination_stem: Path) -> Path:
 
 def image_stem(event_url: str) -> str:
     event_digest = hashlib.sha256(event_url.encode("utf-8")).hexdigest()[:24]
-    return f"{event_digest}-{PROCESSING_FINGERPRINT}"
+    return f"{event_digest}-{processing_fingerprint()}"
 
 
 def fetch_and_render(
@@ -204,6 +209,14 @@ def validate_index_events(index: Any, label: str) -> list[dict[str, Any]]:
         raise ArchiveError(f"{label}.events must be an array")
     if not all(isinstance(event, dict) for event in events):
         raise ArchiveError(f"{label}.events must contain only objects")
+    for position, event in enumerate(events):
+        for field in ("uid", "event_url"):
+            value = event.get(field)
+            if not isinstance(value, str) or not value.strip():
+                raise ArchiveError(
+                    f"{label}.events[{position}].{field} "
+                    "must be a non-empty string"
+                )
     return events
 
 
@@ -220,7 +233,6 @@ def load_deployed_events(pages_base_url: str, timeout: float) -> dict[str, Any]:
         return {
             event["uid"]: event
             for event in events
-            if isinstance(event.get("uid"), str) and event["uid"]
         }
     except (
         ArchiveError,
