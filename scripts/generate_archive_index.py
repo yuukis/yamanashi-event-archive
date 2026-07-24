@@ -24,6 +24,7 @@ REQUIRED_EVENT_FIELDS = [
 
 EVENT_DEFAULTS = {
     "event_id": None,
+    "image_url": None,
     "catch": None,
     "hash_tag": None,
     "limit": None,

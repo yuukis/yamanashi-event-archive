@@ -73,6 +73,7 @@ open_status: close
         )
         self.assertEqual(index["events"][0]["group_key"], "yamanashi-web")
         self.assertEqual(index["events"][0]["group_name"], "山梨Web勉強会")
+        self.assertIsNone(index["events"][0]["image_url"])
         self.assertEqual(index["events"][0]["updated_at"], "2012-05-18T20:00:00+09:00")
         self.assertEqual(index["events"][0]["description"], "山梨Web勉強会の初回イベント。")
 

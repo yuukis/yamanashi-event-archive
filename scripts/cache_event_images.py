@@ -1,0 +1,384 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import shutil
+import sys
+import time
+from html.parser import HTMLParser
+from io import BytesIO
+from pathlib import Path
+from typing import Any
+from urllib.error import HTTPError, URLError
+from urllib.parse import urljoin, urlparse
+from urllib.request import Request, urlopen
+
+try:
+    from generate_archive_index import ArchiveError, load_config
+except ModuleNotFoundError:
+    from scripts.generate_archive_index import ArchiveError, load_config
+
+
+USER_AGENT = "YamanashiEventArchiveBot/1.0 (+https://github.com/yuukis/yamanashi-event-archive)"
+MAX_HTML_BYTES = 2 * 1024 * 1024
+MAX_IMAGE_BYTES = 20 * 1024 * 1024
+MAX_INDEX_BYTES = 10 * 1024 * 1024
+OUTPUT_MAX_WIDTH = 640
+MANIFEST_VERSION = 1
+FORMAT_EXTENSIONS = {
+    "JPEG": ".jpg",
+    "PNG": ".png",
+    "WEBP": ".webp",
+    "GIF": ".gif",
+    "AVIF": ".avif",
+    "BMP": ".bmp",
+    "TIFF": ".tiff",
+}
+
+
+class OgImageParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.images: list[str] = []
+
+    def handle_starttag(
+        self, tag: str, attrs: list[tuple[str, str | None]]
+    ) -> None:
+        if tag.lower() != "meta":
+            return
+        values = {key.lower(): value for key, value in attrs if value is not None}
+        property_name = (values.get("property") or values.get("name") or "").lower()
+        content = values.get("content")
+        if property_name in {"og:image", "og:image:url", "og:image:secure_url"} and content:
+            self.images.append(content.strip())
+
+
+def validate_http_url(url: str, label: str) -> None:
+    parsed = urlparse(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ArchiveError(f"{label} must be an absolute HTTP(S) URL: {url}")
+
+
+def read_limited(response: Any, maximum: int, label: str) -> bytes:
+    content_length = response.headers.get("Content-Length")
+    if content_length:
+        try:
+            if int(content_length) > maximum:
+                raise ArchiveError(f"{label} exceeds {maximum} bytes")
+        except ValueError:
+            pass
+    data = response.read(maximum + 1)
+    if len(data) > maximum:
+        raise ArchiveError(f"{label} exceeds {maximum} bytes")
+    return data
+
+
+def request_bytes(url: str, maximum: int, label: str, timeout: float) -> tuple[bytes, str]:
+    validate_http_url(url, label)
+    request = Request(
+        url,
+        headers={
+            "User-Agent": USER_AGENT,
+            "Accept": "text/html,application/xhtml+xml,image/*;q=0.9,*/*;q=0.1",
+        },
+    )
+    with urlopen(request, timeout=timeout) as response:
+        final_url = response.geturl()
+        validate_http_url(final_url, f"redirected {label}")
+        return read_limited(response, maximum, label), final_url
+
+
+def find_og_image(html: bytes, page_url: str) -> str:
+    parser = OgImageParser()
+    parser.feed(html.decode("utf-8", errors="replace"))
+    if not parser.images:
+        raise ArchiveError("OGP image was not found")
+    image_url = urljoin(page_url, parser.images[0])
+    validate_http_url(image_url, "OGP image URL")
+    return image_url
+
+
+def render_image(image_bytes: bytes, destination_stem: Path) -> Path:
+    try:
+        from PIL import Image, ImageOps, UnidentifiedImageError
+    except ImportError as exc:
+        raise ArchiveError("Pillow is required: python -m pip install Pillow") from exc
+
+    try:
+        with Image.open(BytesIO(image_bytes)) as source:
+            source_format = (source.format or "").upper()
+            extension = FORMAT_EXTENSIONS.get(source_format)
+            if extension is None:
+                raise ArchiveError(
+                    f"unsupported OGP image format: {source_format or 'unknown'}"
+                )
+
+            source.seek(0)
+            image = ImageOps.exif_transpose(source)
+            if image.width > OUTPUT_MAX_WIDTH:
+                height = max(1, round(image.height * OUTPUT_MAX_WIDTH / image.width))
+                image = image.resize(
+                    (OUTPUT_MAX_WIDTH, height), Image.Resampling.LANCZOS
+                )
+
+            destination = destination_stem.with_suffix(extension)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            if source_format == "JPEG":
+                image.convert("RGB").save(
+                    destination,
+                    source_format,
+                    quality=85,
+                    optimize=True,
+                    progressive=True,
+                )
+            elif source_format == "WEBP":
+                image.save(destination, source_format, quality=85, method=6)
+            elif source_format == "AVIF":
+                image.save(destination, source_format, quality=85)
+            elif source_format in {"PNG", "GIF"}:
+                image.save(destination, source_format, optimize=True)
+            else:
+                image.save(destination, source_format)
+            return destination
+    except ArchiveError:
+        raise
+    except (
+        OSError,
+        ValueError,
+        UnidentifiedImageError,
+        Image.DecompressionBombError,
+    ) as exc:
+        raise ArchiveError(f"downloaded OGP image is invalid: {exc}") from exc
+
+
+def image_stem(event_url: str) -> str:
+    return hashlib.sha256(event_url.encode("utf-8")).hexdigest()[:24]
+
+
+def fetch_and_render(
+    event_url: str, destination_stem: Path, timeout: float
+) -> tuple[str, Path]:
+    html, final_page_url = request_bytes(
+        event_url, MAX_HTML_BYTES, "event page", timeout
+    )
+    og_image_url = find_og_image(html, final_page_url)
+    image_bytes, _ = request_bytes(
+        og_image_url, MAX_IMAGE_BYTES, "OGP image", timeout
+    )
+    destination = render_image(image_bytes, destination_stem)
+    return og_image_url, destination
+
+
+def load_manifest(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {"version": MANIFEST_VERSION, "events": {}}
+    try:
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ArchiveError(f"could not read image cache manifest {path}: {exc}") from exc
+    if manifest.get("version") != MANIFEST_VERSION or not isinstance(
+        manifest.get("events"), dict
+    ):
+        raise ArchiveError(f"unsupported image cache manifest: {path}")
+    return manifest
+
+
+def load_deployed_events(pages_base_url: str, timeout: float) -> dict[str, Any]:
+    try:
+        data, _ = request_bytes(
+            f"{pages_base_url}/index.json",
+            MAX_INDEX_BYTES,
+            "deployed archive index",
+            timeout,
+        )
+        index = json.loads(data)
+        return {
+            event["uid"]: event
+            for event in index.get("events", [])
+            if isinstance(event, dict) and event.get("uid")
+        }
+    except (
+        ArchiveError,
+        HTTPError,
+        URLError,
+        TimeoutError,
+        OSError,
+        json.JSONDecodeError,
+    ):
+        return {}
+
+
+def deployed_filename(
+    event: dict[str, Any],
+    event_url: str,
+    pages_base_url: str,
+) -> str | None:
+    if event.get("event_url") != event_url:
+        return None
+    image_url = event.get("image_url")
+    expected_prefix = f"{pages_base_url}/assets/events/"
+    if not isinstance(image_url, str) or not image_url.startswith(expected_prefix):
+        return None
+    filename = Path(urlparse(image_url).path).name
+    if Path(filename).stem != image_stem(event_url):
+        return None
+    if Path(filename).suffix.lower() not in FORMAT_EXTENSIONS.values():
+        return None
+    return filename
+
+
+def cache_event_images(args: argparse.Namespace) -> dict[str, int]:
+    index = json.loads(args.index.read_text(encoding="utf-8"))
+    config = load_config(args.config)
+    pages_base_url = (args.pages_base_url or config.get("pages_url") or "").rstrip("/")
+    validate_http_url(pages_base_url, "Pages base URL")
+
+    manifest = load_manifest(args.cache / "manifest.json")
+    cached_events = manifest["events"]
+    next_events: dict[str, dict[str, str]] = {}
+    cache_assets = args.cache / "assets"
+    output_assets = args.output_assets
+    output_assets.mkdir(parents=True, exist_ok=True)
+
+    counts = {"cached": 0, "restored": 0, "fetched": 0, "failed": 0}
+    referenced_filenames: set[str] = set()
+    deployed_events: dict[str, Any] | None = None
+
+    for event in index.get("events", []):
+        uid = event["uid"]
+        event_url = str(event["event_url"])
+        cached = cached_events.get(uid)
+        entry: dict[str, str] | None = None
+        fetched_this_event = False
+        filename = cached.get("filename") if isinstance(cached, dict) else None
+        cached_path = cache_assets / filename if isinstance(filename, str) else None
+
+        if (
+            isinstance(cached, dict)
+            and cached.get("event_url") == event_url
+            and isinstance(filename, str)
+            and Path(filename).name == filename
+            and Path(filename).stem == image_stem(event_url)
+            and Path(filename).suffix.lower() in FORMAT_EXTENSIONS.values()
+            and cached_path is not None
+            and cached_path.is_file()
+        ):
+            entry = cached
+            counts["cached"] += 1
+        else:
+            if deployed_events is None:
+                deployed_events = load_deployed_events(pages_base_url, args.timeout)
+            filename = deployed_filename(
+                deployed_events.get(uid, {}), event_url, pages_base_url
+            )
+            try:
+                if filename is None:
+                    raise ArchiveError("deployed event image was not found")
+                deployed_url = f"{pages_base_url}/assets/events/{filename}"
+                deployed_image, _ = request_bytes(
+                    deployed_url, MAX_IMAGE_BYTES, "deployed event image", args.timeout
+                )
+                cached_path = cache_assets / filename
+                cached_path.parent.mkdir(parents=True, exist_ok=True)
+                cached_path.write_bytes(deployed_image)
+                entry = {
+                    "event_url": event_url,
+                    "filename": filename,
+                }
+                counts["restored"] += 1
+            except (ArchiveError, HTTPError, URLError, TimeoutError, OSError):
+                try:
+                    source_image_url, cached_path = fetch_and_render(
+                        event_url,
+                        cache_assets / image_stem(event_url),
+                        args.timeout,
+                    )
+                    filename = cached_path.name
+                    entry = {
+                        "event_url": event_url,
+                        "filename": filename,
+                        "source_image_url": source_image_url,
+                    }
+                    counts["fetched"] += 1
+                    fetched_this_event = True
+                except (
+                    ArchiveError,
+                    HTTPError,
+                    URLError,
+                    TimeoutError,
+                    OSError,
+                ) as exc:
+                    counts["failed"] += 1
+                    print(f"warning: {uid}: {exc}", file=sys.stderr)
+
+        if entry is None:
+            event["image_url"] = None
+            continue
+
+        next_events[uid] = entry
+        assert isinstance(filename, str)
+        assert cached_path is not None
+        referenced_filenames.add(filename)
+        shutil.copy2(cached_path, output_assets / filename)
+        event["image_url"] = f"{pages_base_url}/assets/events/{filename}"
+
+        if args.delay and fetched_this_event:
+            time.sleep(args.delay)
+
+    for path in output_assets.iterdir():
+        if path.is_file() and path.suffix.lower() in FORMAT_EXTENSIONS.values() and (
+            path.name not in referenced_filenames
+        ):
+            path.unlink()
+
+    args.cache.mkdir(parents=True, exist_ok=True)
+    (args.cache / "manifest.json").write_text(
+        json.dumps(
+            {"version": MANIFEST_VERSION, "events": next_events},
+            ensure_ascii=False,
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    args.index.write_text(
+        json.dumps(index, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    return counts
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Cache event OGP images and add their GitHub Pages URLs to index.json."
+    )
+    parser.add_argument("--index", type=Path, default=Path("public/index.json"))
+    parser.add_argument("--config", type=Path, default=Path("archive.yaml"))
+    parser.add_argument("--cache", type=Path, default=Path(".cache/event-images"))
+    parser.add_argument(
+        "--output-assets", type=Path, default=Path("public/assets/events")
+    )
+    parser.add_argument("--pages-base-url")
+    parser.add_argument("--timeout", type=float, default=20)
+    parser.add_argument("--delay", type=float, default=0)
+    parser.add_argument("--fail-on-error", action="store_true")
+    args = parser.parse_args()
+
+    try:
+        counts = cache_event_images(args)
+    except (ArchiveError, OSError, json.JSONDecodeError, KeyError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    print(
+        "Event images: "
+        f"{counts['cached']} cached, {counts['restored']} restored from Pages, "
+        f"{counts['fetched']} fetched, "
+        f"{counts['failed']} failed"
+    )
+    return 1 if args.fail_on_error and counts["failed"] else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

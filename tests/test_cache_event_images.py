@@ -1,0 +1,121 @@
+import json
+import tempfile
+import unittest
+from argparse import Namespace
+from pathlib import Path
+
+from scripts.cache_event_images import (
+    cache_event_images,
+    find_og_image,
+    image_stem,
+    render_image,
+)
+
+try:
+    from PIL import Image
+
+    PILLOW_AVAILABLE = True
+except ImportError:
+    PILLOW_AVAILABLE = False
+
+
+class CacheEventImagesTest(unittest.TestCase):
+    def test_finds_relative_og_image(self):
+        html = b"""
+        <html><head>
+        <meta property="og:image" content="../images/event.png">
+        </head></html>
+        """
+
+        self.assertEqual(
+            find_og_image(html, "https://example.com/events/1/"),
+            "https://example.com/events/images/event.png",
+        )
+
+    def test_reuses_cached_image_without_fetching(self):
+        root = Path(tempfile.mkdtemp())
+        cache = root / "cache"
+        cache_assets = cache / "assets"
+        cache_assets.mkdir(parents=True)
+        output_assets = root / "public/assets/events"
+        index_path = root / "public/index.json"
+        index_path.parent.mkdir(parents=True, exist_ok=True)
+        config_path = root / "archive.yaml"
+
+        uid = "example-2026-01-01-001@example"
+        event_url = "https://example.com/events/1"
+        filename = image_stem(event_url) + ".png"
+        (cache_assets / filename).write_bytes(b"cached-jpeg")
+        (cache / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "events": {
+                        uid: {
+                            "event_url": event_url,
+                            "filename": filename,
+                            "source_image_url": "https://example.com/ogp.jpg",
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        index_path.write_text(
+            json.dumps({"events": [{"uid": uid, "event_url": event_url}]}),
+            encoding="utf-8",
+        )
+        config_path.write_text(
+            "pages_url: https://owner.github.io/archive\n", encoding="utf-8"
+        )
+
+        counts = cache_event_images(
+            Namespace(
+                index=index_path,
+                config=config_path,
+                cache=cache,
+                output_assets=output_assets,
+                pages_base_url=None,
+                timeout=1,
+                delay=0,
+            )
+        )
+
+        index = json.loads(index_path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            counts, {"cached": 1, "restored": 0, "fetched": 0, "failed": 0}
+        )
+        self.assertEqual(
+            index["events"][0]["image_url"],
+            f"https://owner.github.io/archive/assets/events/{filename}",
+        )
+        self.assertEqual((output_assets / filename).read_bytes(), b"cached-jpeg")
+
+    @unittest.skipUnless(PILLOW_AVAILABLE, "Pillow is not installed")
+    def test_resizes_to_640px_and_preserves_common_image_formats(self):
+        root = Path(tempfile.mkdtemp())
+        formats = {
+            "JPEG": ".jpg",
+            "PNG": ".png",
+            "WEBP": ".webp",
+            "GIF": ".gif",
+        }
+
+        for image_format, extension in formats.items():
+            with self.subTest(image_format=image_format):
+                source_path = root / f"source{extension}"
+                Image.new("RGB", (1280, 800), (255, 0, 0)).save(
+                    source_path, image_format
+                )
+                output_path = render_image(
+                    source_path.read_bytes(), root / f"output-{image_format.lower()}"
+                )
+
+                with Image.open(output_path) as result:
+                    self.assertEqual(output_path.suffix, extension)
+                    self.assertEqual(result.format, image_format)
+                    self.assertEqual(result.size, (640, 400))
+
+
+if __name__ == "__main__":
+    unittest.main()

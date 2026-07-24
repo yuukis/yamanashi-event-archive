@@ -11,6 +11,8 @@ Markdown + YAML front matter のイベント原本から、[Yamanashi Tech Event
 - `content/events/{group_key}/{YYYY-MM-DD}-{serial}.md`: イベント原本です。
 - `public/index.json`: 生成された archive index です。GitHub Pages ではこの
   ディレクトリを公開します。
+- `public/assets/events/*`: GitHub Actions が取得・リサイズしたイベントの
+  OGP画像です（ビルド生成物のためリポジトリには保存しません）。
 
 ## 生成
 
@@ -51,6 +53,28 @@ address: 山梨県甲府市北口2-8-1
 本文は `description` が未指定の場合に使われます。
 `updated_at` はビルド時刻から補完されないため、原本サイトの更新日時、
 公開日時、または取得できない場合は `started_at` を明示してください。
+
+## イベント画像
+
+`main` ブランチのデプロイでは、各イベントの `event_url` から `og:image` を
+取得し、縦横比を維持したまま横幅最大640pxへ縮小します。画像は元画像と同じ
+形式で保存します。
+画像は GitHub Pages の `assets/events/` から配信され、そのURLがイベントの
+`image_url` に入ります。OGPがない、リンク切れなどで取得できないイベントは
+`image_url: null` となり、ほかのイベントの公開は継続します。
+
+取得済み画像と、イベントUID・`event_url` の対応は GitHub Actions のキャッシュ
+に保存します。通常の更新ではキャッシュを再利用するため、新規イベントまたは
+`event_url` が変わったイベントだけを取得します。Actionsのキャッシュが失効した
+場合も、Pagesに公開済みの変換画像を再利用します。
+
+ローカルで画像まで生成する場合は、依存ライブラリを入れてから実行します。
+
+```bash
+python3 -m pip install -r requirements-image.txt
+python3 scripts/generate_archive_index.py
+python3 scripts/cache_event_images.py
+```
 
 ## 検証
 
