@@ -8,6 +8,11 @@ on:
     branches:
       - main
   workflow_dispatch:
+    inputs:
+      fetch_uids:
+        description: Event UIDs to refetch (comma, space, or newline separated)
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -38,7 +43,9 @@ jobs:
             event-images-${{ runner.os }}-${{ hashFiles('scripts/cache_event_images.py', 'requirements-image.txt') }}-
       - name: Fetch new event OGP images
         if: github.event_name != 'pull_request'
-        run: python scripts/cache_event_images.py
+        env:
+          FETCH_UIDS: ${{ github.event.inputs.fetch_uids }}
+        run: python scripts/cache_event_images.py --fetch-uids "$FETCH_UIDS"
       - name: Summarize generated archive index
         run: |
           python - <<'PY' >> "$GITHUB_STEP_SUMMARY"

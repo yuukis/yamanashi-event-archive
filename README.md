@@ -68,12 +68,26 @@ address: 山梨県甲府市北口2-8-1
 `event_url` が変わったイベントだけを取得します。Actionsのキャッシュが失効した
 場合も、Pagesに公開済みの変換画像を再利用します。
 
+特定イベントだけを再取得する場合は、GitHub Actionsの
+`Deploy archive index to GitHub Pages` を手動実行し、`fetch_uids` に対象の
+イベントUIDを入力します。UIDはカンマ、空白、または改行で複数指定できます。
+指定時は対象イベントだけを元サイトから再取得し、対象外イベントはキャッシュ
+またはPagesの既存画像を再利用します。再取得に失敗しても既存画像があれば維持
+されます。
+
 ローカルで画像まで生成する場合は、依存ライブラリを入れてから実行します。
 
 ```bash
 python3 -m pip install -r requirements-image.txt
 python3 scripts/generate_archive_index.py
 python3 scripts/cache_event_images.py
+```
+
+UIDを指定して再取得する場合:
+
+```bash
+python3 scripts/cache_event_images.py \
+  --fetch-uids "group-2026-01-01-001@yamanashi-event-archive"
 ```
 
 ## 検証
