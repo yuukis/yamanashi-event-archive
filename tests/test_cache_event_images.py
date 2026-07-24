@@ -1,0 +1,225 @@
+import json
+import tempfile
+import unittest
+from argparse import Namespace
+from pathlib import Path
+from unittest.mock import patch
+from urllib.request import Request
+
+from scripts.cache_event_images import (
+    cache_event_images,
+    find_og_image,
+    image_stem,
+    load_deployed_events,
+    load_manifest,
+    processing_fingerprint,
+    render_image,
+    SafeRedirectHandler,
+    validate_http_url,
+    validate_index_events,
+)
+from scripts.generate_archive_index import ArchiveError
+
+try:
+    from PIL import Image
+
+    PILLOW_AVAILABLE = True
+except ImportError:
+    PILLOW_AVAILABLE = False
+
+
+class CacheEventImagesTest(unittest.TestCase):
+    def test_finds_relative_og_image(self):
+        html = b"""
+        <html><head>
+        <meta property="og:image" content="../images/event.png">
+        </head></html>
+        """
+
+        self.assertEqual(
+            find_og_image(html, "https://example.com/events/1/"),
+            "https://example.com/events/images/event.png",
+        )
+
+    def test_reuses_cached_image_without_fetching(self):
+        root = Path(tempfile.mkdtemp())
+        cache = root / "cache"
+        cache_assets = cache / "assets"
+        cache_assets.mkdir(parents=True)
+        output_assets = root / "public/assets/events"
+        index_path = root / "public/index.json"
+        index_path.parent.mkdir(parents=True, exist_ok=True)
+        config_path = root / "archive.yaml"
+
+        uid = "example-2026-01-01-001@example"
+        event_url = "https://example.com/events/1"
+        filename = image_stem(event_url) + ".png"
+        (cache_assets / filename).write_bytes(b"cached-jpeg")
+        (cache / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "events": {
+                        uid: {
+                            "event_url": event_url,
+                            "filename": filename,
+                            "source_image_url": "https://example.com/ogp.jpg",
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        index_path.write_text(
+            json.dumps({"events": [{"uid": uid, "event_url": event_url}]}),
+            encoding="utf-8",
+        )
+        config_path.write_text(
+            "pages_url: https://owner.github.io/archive\n", encoding="utf-8"
+        )
+
+        counts = cache_event_images(
+            Namespace(
+                index=index_path,
+                config=config_path,
+                cache=cache,
+                output_assets=output_assets,
+                pages_base_url=None,
+                timeout=1,
+                delay=0,
+            )
+        )
+
+        index = json.loads(index_path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            counts, {"cached": 1, "restored": 0, "fetched": 0, "failed": 0}
+        )
+        self.assertEqual(
+            index["events"][0]["image_url"],
+            f"https://owner.github.io/archive/assets/events/{filename}",
+        )
+        self.assertEqual((output_assets / filename).read_bytes(), b"cached-jpeg")
+
+    def test_invalid_deployed_index_falls_back_to_empty_events(self):
+        with patch(
+            "scripts.cache_event_images.request_bytes",
+            return_value=(b"[]", "https://owner.github.io/archive/index.json"),
+        ):
+            self.assertEqual(
+                load_deployed_events("https://owner.github.io/archive", timeout=1),
+                {},
+            )
+
+    def test_rejects_invalid_local_index_shape(self):
+        root = Path(tempfile.mkdtemp())
+        index_path = root / "public/index.json"
+        index_path.parent.mkdir(parents=True)
+        index_path.write_text("[]", encoding="utf-8")
+        config_path = root / "archive.yaml"
+        config_path.write_text(
+            "pages_url: https://owner.github.io/archive\n", encoding="utf-8"
+        )
+
+        with self.assertRaisesRegex(ArchiveError, "archive index root must be an object"):
+            cache_event_images(
+                Namespace(
+                    index=index_path,
+                    config=config_path,
+                    cache=root / "cache",
+                    output_assets=root / "public/assets/events",
+                    pages_base_url=None,
+                    timeout=1,
+                    delay=0,
+                )
+            )
+
+    def test_rejects_event_without_required_fields(self):
+        with self.assertRaisesRegex(
+            ArchiveError,
+            r"archive index\.events\[0\]\.uid must be a non-empty string",
+        ):
+            validate_index_events(
+                {"events": [{"event_url": "https://example.com/events/1"}]},
+                "archive index",
+            )
+
+    def test_reports_processing_dependency_read_error(self):
+        processing_fingerprint.cache_clear()
+        try:
+            with patch.object(Path, "read_bytes", side_effect=OSError("denied")):
+                with self.assertRaisesRegex(
+                    ArchiveError, "could not read image processing dependency"
+                ):
+                    processing_fingerprint()
+        finally:
+            processing_fingerprint.cache_clear()
+
+    def test_rejects_local_and_non_global_ip_urls(self):
+        rejected_urls = [
+            "http://localhost/event",
+            "http://images.localhost/event.png",
+            "http://127.0.0.1/event",
+            "http://10.0.0.1/event",
+            "http://169.254.169.254/latest/meta-data",
+            "http://[::1]/event",
+        ]
+
+        for url in rejected_urls:
+            with self.subTest(url=url):
+                with self.assertRaises(ArchiveError):
+                    validate_http_url(url, "test URL")
+
+        validate_http_url("https://example.com/event", "test URL")
+        validate_http_url("https://8.8.8.8/event", "test URL")
+
+    def test_rejects_non_global_redirect_before_following(self):
+        handler = SafeRedirectHandler()
+        with self.assertRaisesRegex(ArchiveError, "redirect URL must not target"):
+            handler.redirect_request(
+                Request("https://example.com/event"),
+                None,
+                302,
+                "Found",
+                {},
+                "http://127.0.0.1/internal",
+            )
+
+    def test_ignores_corrupted_cache_manifest(self):
+        root = Path(tempfile.mkdtemp())
+        manifest_path = root / "manifest.json"
+        manifest_path.write_text("{invalid", encoding="utf-8")
+
+        with patch("sys.stderr") as stderr:
+            manifest = load_manifest(manifest_path)
+
+        self.assertEqual(manifest, {"version": 1, "events": {}})
+        self.assertTrue(stderr.write.called)
+
+    @unittest.skipUnless(PILLOW_AVAILABLE, "Pillow is not installed")
+    def test_resizes_to_640px_and_preserves_common_image_formats(self):
+        root = Path(tempfile.mkdtemp())
+        formats = {
+            "JPEG": ".jpg",
+            "PNG": ".png",
+            "WEBP": ".webp",
+            "GIF": ".gif",
+        }
+
+        for image_format, extension in formats.items():
+            with self.subTest(image_format=image_format):
+                source_path = root / f"source{extension}"
+                Image.new("RGB", (1280, 800), (255, 0, 0)).save(
+                    source_path, image_format
+                )
+                output_path = render_image(
+                    source_path.read_bytes(), root / f"output-{image_format.lower()}"
+                )
+
+                with Image.open(output_path) as result:
+                    self.assertEqual(output_path.suffix, extension)
+                    self.assertEqual(result.format, image_format)
+                    self.assertEqual(result.size, (640, 400))
+
+
+if __name__ == "__main__":
+    unittest.main()
