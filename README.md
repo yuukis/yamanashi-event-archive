@@ -66,7 +66,8 @@ address: 山梨県甲府市北口2-8-1
 取得済み画像と、イベントUID・`event_url` の対応は GitHub Actions のキャッシュ
 に保存します。通常の更新ではキャッシュを再利用するため、新規イベントまたは
 `event_url` が変わったイベントだけを取得します。Actionsのキャッシュが失効した
-場合も、Pagesに公開済みの変換画像を再利用します。
+場合も、Pagesに公開済みの変換画像を再利用します。キャッシュは実行ごとの
+スナップショットとして保存され、次回実行では最新のものを再利用します。
 
 特定イベントだけを再取得する場合は、GitHub Actionsの
 `Deploy archive index to GitHub Pages` を手動実行し、`fetch_uids` に対象の
