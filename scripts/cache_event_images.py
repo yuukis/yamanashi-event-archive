@@ -14,7 +14,7 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import urljoin, urlparse
+from urllib.parse import quote, urljoin, urlparse, urlunparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 try:
@@ -91,6 +91,52 @@ def validate_http_url(url: str, label: str) -> None:
         raise ArchiveError(f"{label} must not target a non-global IP address: {url}")
 
 
+def encode_http_url(url: str, label: str) -> str:
+    validate_http_url(url, label)
+    parsed = urlparse(url)
+    hostname = parsed.hostname
+    assert hostname is not None
+
+    try:
+        address = ipaddress.ip_address(hostname)
+    except ValueError:
+        try:
+            encoded_hostname = hostname.encode("idna").decode("ascii")
+        except UnicodeError as exc:
+            raise ArchiveError(f"{label} contains an invalid hostname: {url}") from exc
+    else:
+        encoded_hostname = address.compressed
+        if address.version == 6:
+            encoded_hostname = f"[{encoded_hostname}]"
+
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ArchiveError(f"{label} contains an invalid port: {url}") from exc
+
+    userinfo = ""
+    if parsed.username is not None:
+        userinfo = quote(parsed.username, safe="")
+        if parsed.password is not None:
+            userinfo += ":" + quote(parsed.password, safe="")
+        userinfo += "@"
+
+    netloc = userinfo + encoded_hostname
+    if port is not None:
+        netloc += f":{port}"
+
+    return urlunparse(
+        (
+            parsed.scheme,
+            netloc,
+            quote(parsed.path, safe="/%:@!$&'()*+,;=-._~"),
+            quote(parsed.params, safe="/%:@!$&'()*+,;=-._~"),
+            quote(parsed.query, safe="/?%:@!$&'()*+,;=-._~"),
+            quote(parsed.fragment, safe="/?%:@!$&'()*+,;=-._~"),
+        )
+    )
+
+
 class SafeRedirectHandler(HTTPRedirectHandler):
     def redirect_request(
         self,
@@ -101,8 +147,8 @@ class SafeRedirectHandler(HTTPRedirectHandler):
         headers: Any,
         newurl: str,
     ) -> Request | None:
-        validate_http_url(newurl, "redirect URL")
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        encoded_url = encode_http_url(newurl, "redirect URL")
+        return super().redirect_request(req, fp, code, msg, headers, encoded_url)
 
 
 def read_limited(response: Any, maximum: int, label: str) -> bytes:
@@ -120,9 +166,9 @@ def read_limited(response: Any, maximum: int, label: str) -> bytes:
 
 
 def request_bytes(url: str, maximum: int, label: str, timeout: float) -> tuple[bytes, str]:
-    validate_http_url(url, label)
+    encoded_url = encode_http_url(url, label)
     request = Request(
-        url,
+        encoded_url,
         headers={
             "User-Agent": USER_AGENT,
             "Accept": "text/html,application/xhtml+xml,image/*;q=0.9,*/*;q=0.1",
@@ -386,6 +432,7 @@ def cache_event_images(args: argparse.Namespace) -> dict[str, int]:
                     URLError,
                     TimeoutError,
                     OSError,
+                    UnicodeError,
                 ) as exc:
                     counts["failed"] += 1
                     print(f"warning: {uid}: {exc}", file=sys.stderr)
@@ -444,7 +491,13 @@ def main() -> int:
 
     try:
         counts = cache_event_images(args)
-    except (ArchiveError, OSError, json.JSONDecodeError, KeyError) as exc:
+    except (
+        ArchiveError,
+        OSError,
+        UnicodeError,
+        json.JSONDecodeError,
+        KeyError,
+    ) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
