@@ -14,7 +14,7 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urljoin, urlparse, urlunparse
+from urllib.parse import parse_qs, quote, urljoin, urlparse, urlunparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 try:
@@ -28,7 +28,7 @@ MAX_HTML_BYTES = 2 * 1024 * 1024
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 MAX_INDEX_BYTES = 10 * 1024 * 1024
 OUTPUT_MAX_WIDTH = 640
-MANIFEST_VERSION = 1
+MANIFEST_VERSION = 2
 WEB_ARCHIVE_HOST = "web.archive.org"
 WEB_ARCHIVE_TIMEOUT = 60
 WEB_ARCHIVE_RETRY_DELAY = 2
@@ -46,7 +46,11 @@ FORMAT_EXTENSIONS = {
 @cache
 def processing_fingerprint() -> str:
     hasher = hashlib.sha256()
-    paths = (Path(__file__), Path(__file__).parent.parent / "requirements-image.txt")
+    repository_root = Path(__file__).parent.parent
+    paths = (
+        repository_root / "image-processing-version.txt",
+        repository_root / "requirements-image.txt",
+    )
     for path in paths:
         try:
             hasher.update(path.read_bytes())
@@ -269,9 +273,19 @@ def render_image(image_bytes: bytes, destination_stem: Path) -> Path:
         raise ArchiveError(f"downloaded OGP image is invalid: {exc}") from exc
 
 
-def image_stem(event_url: str) -> str:
-    event_digest = hashlib.sha256(event_url.encode("utf-8")).hexdigest()[:24]
-    return f"{event_digest}-{processing_fingerprint()}"
+def image_stem(uid: str) -> str:
+    return hashlib.sha256(uid.encode("utf-8")).hexdigest()[:24]
+
+
+def is_published_image_filename(filename: str) -> bool:
+    path = Path(filename)
+    stem = path.stem
+    return (
+        path.name == filename
+        and len(stem) == 24
+        and all(character in "0123456789abcdef" for character in stem)
+        and path.suffix.lower() in FORMAT_EXTENSIONS.values()
+    )
 
 
 def fetch_and_render(
@@ -359,6 +373,7 @@ def load_deployed_events(pages_base_url: str, timeout: float) -> dict[str, Any]:
 
 def deployed_filename(
     event: dict[str, Any],
+    uid: str,
     event_url: str,
     pages_base_url: str,
 ) -> str | None:
@@ -368,12 +383,17 @@ def deployed_filename(
     expected_prefix = f"{pages_base_url}/assets/events/"
     if not isinstance(image_url, str) or not image_url.startswith(expected_prefix):
         return None
-    filename = Path(urlparse(image_url).path).name
-    if Path(filename).stem != image_stem(event_url):
+    parsed_image_url = urlparse(image_url)
+    filename = Path(parsed_image_url.path).name
+    if not is_published_image_filename(filename):
         return None
-    if Path(filename).suffix.lower() not in FORMAT_EXTENSIONS.values():
+    filename_stem = Path(filename).stem
+    if filename_stem == image_stem(uid):
+        versions = parse_qs(parsed_image_url.query).get("v", [])
+        if len(versions) == 1 and versions[0] == processing_fingerprint():
+            return filename
         return None
-    return filename
+    return None
 
 
 def parse_fetch_uids(raw: str | None) -> set[str] | None:
@@ -387,11 +407,12 @@ def parse_fetch_uids(raw: str | None) -> set[str] | None:
 
 
 def fetch_into_cache(
+    uid: str,
     event_url: str,
     cache_assets: Path,
     timeout: float,
 ) -> tuple[str, Path]:
-    image_name = image_stem(event_url)
+    image_name = image_stem(uid)
     staging_directory = cache_assets / ".staging"
     staging_stem = staging_directory / image_name
     try:
@@ -442,6 +463,7 @@ def cache_event_images(args: argparse.Namespace) -> dict[str, int]:
     cached_events = manifest["events"]
     next_events: dict[str, dict[str, str]] = {}
     cache_assets = args.cache / "assets"
+    cache_assets.mkdir(parents=True, exist_ok=True)
     output_assets = args.output_assets
     output_assets.mkdir(parents=True, exist_ok=True)
 
@@ -452,7 +474,6 @@ def cache_event_images(args: argparse.Namespace) -> dict[str, int]:
         "failed": 0,
         "missing": 0,
     }
-    referenced_filenames: set[str] = set()
     deployed_events: dict[str, Any] | None = None
 
     for event in events:
@@ -468,10 +489,10 @@ def cache_event_images(args: argparse.Namespace) -> dict[str, int]:
         if (
             isinstance(cached, dict)
             and cached.get("event_url") == event_url
+            and cached.get("processing_fingerprint") == processing_fingerprint()
             and isinstance(filename, str)
-            and Path(filename).name == filename
-            and Path(filename).stem == image_stem(event_url)
-            and Path(filename).suffix.lower() in FORMAT_EXTENSIONS.values()
+            and Path(filename).stem == image_stem(uid)
+            and is_published_image_filename(filename)
             and cached_path is not None
             and cached_path.is_file()
         ):
@@ -482,21 +503,25 @@ def cache_event_images(args: argparse.Namespace) -> dict[str, int]:
             if deployed_events is None:
                 deployed_events = load_deployed_events(pages_base_url, args.timeout)
             filename = deployed_filename(
-                deployed_events.get(uid, {}), event_url, pages_base_url
+                deployed_events.get(uid, {}), uid, event_url, pages_base_url
             )
             try:
                 if filename is None:
                     raise ArchiveError("deployed event image was not found")
-                deployed_url = f"{pages_base_url}/assets/events/{filename}"
-                deployed_image, _ = request_bytes(
-                    deployed_url, MAX_IMAGE_BYTES, "deployed event image", args.timeout
-                )
                 cached_path = cache_assets / filename
-                cached_path.parent.mkdir(parents=True, exist_ok=True)
-                cached_path.write_bytes(deployed_image)
+                if not cached_path.is_file():
+                    deployed_url = f"{pages_base_url}/assets/events/{filename}"
+                    deployed_image, _ = request_bytes(
+                        deployed_url,
+                        MAX_IMAGE_BYTES,
+                        "deployed event image",
+                        args.timeout,
+                    )
+                    cached_path.write_bytes(deployed_image)
                 entry = {
                     "event_url": event_url,
                     "filename": filename,
+                    "processing_fingerprint": processing_fingerprint(),
                 }
                 entry_origin = "restored"
             except (ArchiveError, HTTPError, URLError, TimeoutError, OSError):
@@ -510,6 +535,7 @@ def cache_event_images(args: argparse.Namespace) -> dict[str, int]:
         if should_fetch:
             try:
                 source_image_url, fetched_path = fetch_into_cache(
+                    uid,
                     event_url,
                     cache_assets,
                     args.timeout,
@@ -520,6 +546,7 @@ def cache_event_images(args: argparse.Namespace) -> dict[str, int]:
                     "event_url": event_url,
                     "filename": filename,
                     "source_image_url": source_image_url,
+                    "processing_fingerprint": processing_fingerprint(),
                 }
                 entry_origin = "fetched"
                 fetched_this_event = True
@@ -551,16 +578,33 @@ def cache_event_images(args: argparse.Namespace) -> dict[str, int]:
         next_events[uid] = entry
         assert isinstance(filename, str)
         assert cached_path is not None
-        referenced_filenames.add(filename)
-        shutil.copy2(cached_path, output_assets / filename)
-        event["image_url"] = f"{pages_base_url}/assets/events/{filename}"
+        event["image_url"] = (
+            f"{pages_base_url}/assets/events/{filename}"
+            f"?v={processing_fingerprint()}"
+        )
 
         if args.delay and fetched_this_event:
             time.sleep(args.delay)
 
+    published_filenames: set[str] = set()
+    published_stems = {
+        Path(entry["filename"]).stem
+        for entry in next_events.values()
+    }
+    for path in cache_assets.iterdir():
+        if (
+            path.is_file()
+            and is_published_image_filename(path.name)
+            and path.stem in published_stems
+        ):
+            shutil.copy2(path, output_assets / path.name)
+            published_filenames.add(path.name)
+
     for path in output_assets.iterdir():
-        if path.is_file() and path.suffix.lower() in FORMAT_EXTENSIONS.values() and (
-            path.name not in referenced_filenames
+        if (
+            path.is_file()
+            and path.suffix.lower() in FORMAT_EXTENSIONS.values()
+            and path.name not in published_filenames
         ):
             path.unlink()
 
