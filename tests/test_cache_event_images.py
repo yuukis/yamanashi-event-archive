@@ -110,10 +110,12 @@ class CacheEventImagesTest(unittest.TestCase):
             },
         )
         self.assertEqual(
-            index["events"][0]["image_url"].split("?")[0],
-            f"https://owner.github.io/archive/assets/events/{filename}",
+            index["events"][0]["image_url"],
+            (
+                f"https://owner.github.io/archive/assets/events/{filename}"
+                f"?v={processing_fingerprint()}"
+            ),
         )
-        self.assertIn(f"?v={processing_fingerprint()}-", index["events"][0]["image_url"])
         self.assertEqual((output_assets / filename).read_bytes(), b"cached-jpeg")
 
     def test_image_filename_is_stable_for_uid(self):
@@ -134,7 +136,7 @@ class CacheEventImagesTest(unittest.TestCase):
             "event_url": event_url,
             "image_url": (
                 f"{pages_base_url}/assets/events/{filename}"
-                f"?v={processing_fingerprint()}-0123456789ab"
+                f"?v={processing_fingerprint()}"
             ),
         }
 
@@ -144,7 +146,7 @@ class CacheEventImagesTest(unittest.TestCase):
         )
         event["image_url"] = (
             f"{pages_base_url}/assets/events/{filename}"
-            "?v=old-processing-0123456789ab"
+            "?v=old-processing"
         )
         self.assertIsNone(
             deployed_filename(event, uid, event_url, pages_base_url)
@@ -167,7 +169,7 @@ class CacheEventImagesTest(unittest.TestCase):
             "event_url": event_url,
             "image_url": (
                 f"{pages_base_url}/assets/events/{filename}"
-                f"?v={processing_fingerprint()}-0123456789ab"
+                f"?v={processing_fingerprint()}"
             ),
         }
         index_path.write_text(
@@ -308,8 +310,9 @@ class CacheEventImagesTest(unittest.TestCase):
         cache_assets = cache / "assets"
         cache_assets.mkdir(parents=True)
         output_assets = root / "public/assets/events"
+        output_assets.mkdir(parents=True)
         index_path = root / "public/index.json"
-        index_path.parent.mkdir(parents=True)
+        index_path.parent.mkdir(parents=True, exist_ok=True)
         config_path = root / "archive.yaml"
         config_path.write_text(
             "pages_url: https://owner.github.io/archive\n", encoding="utf-8"
@@ -320,9 +323,14 @@ class CacheEventImagesTest(unittest.TestCase):
         target_url = "https://example.com/events/target"
         other_url = "https://example.com/events/other"
         target_filename = image_stem(target_uid) + ".png"
+        target_old_filename = image_stem(target_uid) + ".jpg"
         other_filename = image_stem(other_uid) + ".png"
+        orphan_filename = image_stem("removed-2026-01-01-001@example") + ".png"
         (cache_assets / target_filename).write_bytes(b"old-target")
+        (cache_assets / target_old_filename).write_bytes(b"older-target-format")
         (cache_assets / other_filename).write_bytes(b"old-other")
+        (cache_assets / orphan_filename).write_bytes(b"orphan")
+        (output_assets / orphan_filename).write_bytes(b"previously-published-orphan")
         (cache / "manifest.json").write_text(
             json.dumps(
                 {
@@ -359,10 +367,10 @@ class CacheEventImagesTest(unittest.TestCase):
             event_url: str, destination_stem: Path, timeout: float
         ) -> tuple[str, Path]:
             self.assertEqual(event_url, target_url)
-            destination = destination_stem.with_suffix(".webp")
+            destination = destination_stem.with_suffix(".png")
             destination.parent.mkdir(parents=True, exist_ok=True)
             destination.write_bytes(b"new-target")
-            return "https://example.com/target.webp", destination
+            return "https://example.com/target.png", destination
 
         with patch(
             "scripts.cache_event_images.fetch_and_render",
@@ -393,20 +401,27 @@ class CacheEventImagesTest(unittest.TestCase):
                 "missing": 0,
             },
         )
-        self.assertTrue(index["events"][0]["image_url"].split("?")[0].endswith(".webp"))
+        self.assertEqual(
+            index["events"][0]["image_url"],
+            (
+                "https://owner.github.io/archive/assets/events/"
+                f"{target_filename}?v={processing_fingerprint()}"
+            ),
+        )
         self.assertTrue(index["events"][1]["image_url"].split("?")[0].endswith(".png"))
         self.assertEqual(
-            (output_assets / (image_stem(target_uid) + ".webp")).read_bytes(),
+            (output_assets / target_filename).read_bytes(),
             b"new-target",
         )
         self.assertEqual(
-            (output_assets / target_filename).read_bytes(),
-            b"old-target",
+            (output_assets / target_old_filename).read_bytes(),
+            b"older-target-format",
         )
         self.assertEqual(
             (output_assets / other_filename).read_bytes(),
             b"old-other",
         )
+        self.assertFalse((output_assets / orphan_filename).exists())
 
     def test_targeted_refetch_failure_keeps_existing_image(self):
         root = Path(tempfile.mkdtemp())

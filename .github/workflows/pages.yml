@@ -42,7 +42,6 @@ jobs:
           restore-keys: |
             event-images-${{ runner.os }}-${{ hashFiles('image-processing-version.txt', 'requirements-image.txt') }}-${{ hashFiles('content/events/**/*.md') }}
             event-images-${{ runner.os }}-${{ hashFiles('image-processing-version.txt', 'requirements-image.txt') }}-
-            event-images-${{ runner.os }}-
       - name: Fetch new event OGP images
         if: github.event_name != 'pull_request'
         env:

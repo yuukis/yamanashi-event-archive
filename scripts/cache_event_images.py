@@ -390,16 +390,7 @@ def deployed_filename(
     filename_stem = Path(filename).stem
     if filename_stem == image_stem(uid):
         versions = parse_qs(parsed_image_url.query).get("v", [])
-        version_parts = versions[0].split("-") if len(versions) == 1 else []
-        if (
-            len(version_parts) == 2
-            and version_parts[0] == processing_fingerprint()
-            and len(version_parts[1]) == 12
-            and all(
-                character in "0123456789abcdef"
-                for character in version_parts[1]
-            )
-        ):
+        if len(versions) == 1 and versions[0] == processing_fingerprint():
             return filename
         return None
     return None
@@ -587,18 +578,25 @@ def cache_event_images(args: argparse.Namespace) -> dict[str, int]:
         next_events[uid] = entry
         assert isinstance(filename, str)
         assert cached_path is not None
-        content_fingerprint = hashlib.sha256(cached_path.read_bytes()).hexdigest()[:12]
         event["image_url"] = (
             f"{pages_base_url}/assets/events/{filename}"
-            f"?v={processing_fingerprint()}-{content_fingerprint}"
+            f"?v={processing_fingerprint()}"
         )
 
         if args.delay and fetched_this_event:
             time.sleep(args.delay)
 
     published_filenames: set[str] = set()
+    published_stems = {
+        Path(entry["filename"]).stem
+        for entry in next_events.values()
+    }
     for path in cache_assets.iterdir():
-        if path.is_file() and is_published_image_filename(path.name):
+        if (
+            path.is_file()
+            and is_published_image_filename(path.name)
+            and path.stem in published_stems
+        ):
             shutil.copy2(path, output_assets / path.name)
             published_filenames.add(path.name)
 
