@@ -38,8 +38,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .cache/event-images
-          key: event-images-${{ runner.os }}-${{ hashFiles('scripts/cache_event_images.py', 'requirements-image.txt') }}-${{ hashFiles('content/events/**/*.md') }}
+          key: event-images-${{ runner.os }}-${{ hashFiles('scripts/cache_event_images.py', 'requirements-image.txt') }}-${{ hashFiles('content/events/**/*.md') }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
+            event-images-${{ runner.os }}-${{ hashFiles('scripts/cache_event_images.py', 'requirements-image.txt') }}-${{ hashFiles('content/events/**/*.md') }}
             event-images-${{ runner.os }}-${{ hashFiles('scripts/cache_event_images.py', 'requirements-image.txt') }}-
       - name: Fetch new event OGP images
         if: github.event_name != 'pull_request'

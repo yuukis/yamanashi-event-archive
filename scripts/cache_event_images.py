@@ -29,6 +29,9 @@ MAX_IMAGE_BYTES = 20 * 1024 * 1024
 MAX_INDEX_BYTES = 10 * 1024 * 1024
 OUTPUT_MAX_WIDTH = 640
 MANIFEST_VERSION = 1
+WEB_ARCHIVE_HOST = "web.archive.org"
+WEB_ARCHIVE_TIMEOUT = 60
+WEB_ARCHIVE_RETRY_DELAY = 2
 FORMAT_EXTENSIONS = {
     "JPEG": ".jpg",
     "PNG": ".png",
@@ -165,8 +168,18 @@ def read_limited(response: Any, maximum: int, label: str) -> bytes:
     return data
 
 
+def is_timeout_error(exc: BaseException) -> bool:
+    if isinstance(exc, HTTPError):
+        return False
+    reason = exc.reason if isinstance(exc, URLError) else exc
+    return isinstance(reason, TimeoutError) or "timed out" in str(reason).lower()
+
+
 def request_bytes(url: str, maximum: int, label: str, timeout: float) -> tuple[bytes, str]:
     encoded_url = encode_http_url(url, label)
+    hostname = (urlparse(encoded_url).hostname or "").rstrip(".").lower()
+    is_web_archive = hostname == WEB_ARCHIVE_HOST
+    request_timeout = max(timeout, WEB_ARCHIVE_TIMEOUT) if is_web_archive else timeout
     request = Request(
         encoded_url,
         headers={
@@ -174,11 +187,23 @@ def request_bytes(url: str, maximum: int, label: str, timeout: float) -> tuple[b
             "Accept": "text/html,application/xhtml+xml,image/*;q=0.9,*/*;q=0.1",
         },
     )
-    opener = build_opener(SafeRedirectHandler())
-    with opener.open(request, timeout=timeout) as response:
-        final_url = response.geturl()
-        validate_http_url(final_url, f"redirected {label}")
-        return read_limited(response, maximum, label), final_url
+    attempts = 2 if is_web_archive else 1
+    for attempt in range(attempts):
+        try:
+            opener = build_opener(SafeRedirectHandler())
+            with opener.open(request, timeout=request_timeout) as response:
+                final_url = response.geturl()
+                validate_http_url(final_url, f"redirected {label}")
+                return read_limited(response, maximum, label), final_url
+        except (TimeoutError, URLError) as exc:
+            if attempt + 1 == attempts or not is_timeout_error(exc):
+                raise
+            print(
+                f"warning: {label} timed out; retrying Web Archive request",
+                file=sys.stderr,
+            )
+            time.sleep(WEB_ARCHIVE_RETRY_DELAY)
+    raise AssertionError("unreachable")
 
 
 def find_og_image(html: bytes, page_url: str) -> str:
