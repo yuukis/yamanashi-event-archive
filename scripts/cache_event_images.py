@@ -177,7 +177,7 @@ def is_timeout_error(exc: BaseException) -> bool:
 
 def request_bytes(url: str, maximum: int, label: str, timeout: float) -> tuple[bytes, str]:
     encoded_url = encode_http_url(url, label)
-    hostname = (urlparse(encoded_url).hostname or "").lower()
+    hostname = (urlparse(encoded_url).hostname or "").rstrip(".").lower()
     is_web_archive = hostname == WEB_ARCHIVE_HOST
     request_timeout = max(timeout, WEB_ARCHIVE_TIMEOUT) if is_web_archive else timeout
     request = Request(

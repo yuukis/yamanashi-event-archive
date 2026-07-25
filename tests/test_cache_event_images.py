@@ -537,7 +537,7 @@ class CacheEventImagesTest(unittest.TestCase):
         self.assertTrue(encoded.isascii())
 
     def test_web_archive_request_uses_longer_timeout_and_retries_once(self):
-        url = "https://web.archive.org/web/20200101000000/https://example.com/"
+        url = "https://web.archive.org./web/20200101000000/https://example.com/"
         response = MagicMock()
         response.__enter__.return_value = response
         response.headers = {}
