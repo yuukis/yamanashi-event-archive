@@ -4,7 +4,8 @@ import unittest
 from argparse import Namespace
 from io import StringIO
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
+from urllib.error import URLError
 from urllib.request import Request
 
 from scripts.cache_event_images import (
@@ -17,6 +18,7 @@ from scripts.cache_event_images import (
     load_manifest,
     parse_fetch_uids,
     processing_fingerprint,
+    request_bytes,
     render_image,
     SafeRedirectHandler,
     validate_http_url,
@@ -533,6 +535,62 @@ class CacheEventImagesTest(unittest.TestCase):
             "?label=%E5%B1%B1%E6%A2%A8&existing=already%20encoded",
         )
         self.assertTrue(encoded.isascii())
+
+    def test_web_archive_request_uses_longer_timeout_and_retries_once(self):
+        url = "https://web.archive.org/web/20200101000000/https://example.com/"
+        response = MagicMock()
+        response.__enter__.return_value = response
+        response.headers = {}
+        response.geturl.return_value = url
+        response.read.return_value = b"archived page"
+        opener = MagicMock()
+        opener.open.side_effect = [
+            URLError(TimeoutError("timed out")),
+            response,
+        ]
+
+        with (
+            patch(
+                "scripts.cache_event_images.build_opener",
+                return_value=opener,
+            ),
+            patch("scripts.cache_event_images.time.sleep") as sleep,
+            patch("sys.stderr", new_callable=StringIO) as stderr,
+        ):
+            data, final_url = request_bytes(url, 1024, "event page", timeout=20)
+
+        self.assertEqual(data, b"archived page")
+        self.assertEqual(final_url, url)
+        self.assertEqual(opener.open.call_count, 2)
+        self.assertEqual(
+            [call.kwargs["timeout"] for call in opener.open.call_args_list],
+            [60, 60],
+        )
+        sleep.assert_called_once_with(2)
+        self.assertIn("retrying Web Archive request", stderr.getvalue())
+
+    def test_regular_request_does_not_retry_timeout(self):
+        opener = MagicMock()
+        opener.open.side_effect = TimeoutError("timed out")
+
+        with (
+            patch(
+                "scripts.cache_event_images.build_opener",
+                return_value=opener,
+            ),
+            patch("scripts.cache_event_images.time.sleep") as sleep,
+        ):
+            with self.assertRaises(TimeoutError):
+                request_bytes(
+                    "https://example.com/event",
+                    1024,
+                    "event page",
+                    timeout=20,
+                )
+
+        opener.open.assert_called_once()
+        self.assertEqual(opener.open.call_args.kwargs["timeout"], 20)
+        sleep.assert_not_called()
 
     def test_ignores_corrupted_cache_manifest(self):
         root = Path(tempfile.mkdtemp())
