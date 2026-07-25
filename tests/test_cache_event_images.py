@@ -15,7 +15,6 @@ from scripts.cache_event_images import (
     fetch_into_cache,
     find_og_image,
     image_stem,
-    legacy_image_stem,
     load_deployed_events,
     load_manifest,
     parse_fetch_uids,
@@ -150,16 +149,6 @@ class CacheEventImagesTest(unittest.TestCase):
         self.assertIsNone(
             deployed_filename(event, uid, event_url, pages_base_url)
         )
-        legacy_filename = (
-            f"{legacy_image_stem(event_url)}-0123456789ab.png"
-        )
-        event["image_url"] = (
-            f"{pages_base_url}/assets/events/{legacy_filename}"
-        )
-        self.assertEqual(
-            deployed_filename(event, uid, event_url, pages_base_url),
-            legacy_filename,
-        )
 
     def test_restores_stable_image_from_pages_when_cache_is_empty(self):
         root = Path(tempfile.mkdtemp())
@@ -229,74 +218,6 @@ class CacheEventImagesTest(unittest.TestCase):
         self.assertEqual(
             index["events"][0]["image_url"].split("?")[0],
             f"{pages_base_url}/assets/events/{filename}",
-        )
-
-    def test_migrates_deployed_legacy_image_without_source_refetch(self):
-        root = Path(tempfile.mkdtemp())
-        index_path = root / "public/index.json"
-        index_path.parent.mkdir(parents=True)
-        config_path = root / "archive.yaml"
-        config_path.write_text(
-            "pages_url: https://owner.github.io/archive\n", encoding="utf-8"
-        )
-        uid = "example-2026-01-01-001@example"
-        event_url = "https://example.com/events/1"
-        stable_filename = image_stem(uid) + ".png"
-        legacy_filename = (
-            f"{legacy_image_stem(event_url)}-0123456789ab.png"
-        )
-        pages_base_url = "https://owner.github.io/archive"
-        deployed_event = {
-            "uid": uid,
-            "event_url": event_url,
-            "image_url": (
-                f"{pages_base_url}/assets/events/{legacy_filename}"
-            ),
-        }
-        index_path.write_text(
-            json.dumps({"events": [{"uid": uid, "event_url": event_url}]}),
-            encoding="utf-8",
-        )
-
-        with (
-            patch(
-                "scripts.cache_event_images.load_deployed_events",
-                return_value={uid: deployed_event},
-            ),
-            patch(
-                "scripts.cache_event_images.request_bytes",
-                return_value=(b"legacy-image", deployed_event["image_url"]),
-            ),
-            patch("scripts.cache_event_images.fetch_and_render") as fetch,
-        ):
-            counts = cache_event_images(
-                Namespace(
-                    index=index_path,
-                    config=config_path,
-                    cache=root / "cache",
-                    output_assets=root / "public/assets/events",
-                    pages_base_url=None,
-                    timeout=1,
-                    delay=0,
-                )
-            )
-
-        output_assets = root / "public/assets/events"
-        index = json.loads(index_path.read_text(encoding="utf-8"))
-        self.assertEqual(counts["restored"], 1)
-        self.assertEqual(counts["fetched"], 0)
-        fetch.assert_not_called()
-        self.assertEqual(
-            (output_assets / stable_filename).read_bytes(),
-            b"legacy-image",
-        )
-        self.assertEqual(
-            (output_assets / legacy_filename).read_bytes(),
-            b"legacy-image",
-        )
-        self.assertEqual(
-            index["events"][0]["image_url"].split("?")[0],
-            f"{pages_base_url}/assets/events/{stable_filename}",
         )
 
     def test_parses_fetch_uids(self):

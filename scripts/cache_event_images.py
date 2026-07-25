@@ -277,30 +277,13 @@ def image_stem(uid: str) -> str:
     return hashlib.sha256(uid.encode("utf-8")).hexdigest()[:24]
 
 
-def legacy_image_stem(event_url: str) -> str:
-    return hashlib.sha256(event_url.encode("utf-8")).hexdigest()[:24]
-
-
 def is_published_image_filename(filename: str) -> bool:
     path = Path(filename)
     stem = path.stem
-    stem_parts = stem.split("-")
-    stable_stem = (
-        len(stem) == 24
-        and all(character in "0123456789abcdef" for character in stem)
-    )
-    legacy_stem = (
-        len(stem_parts) == 2
-        and len(stem_parts[0]) == 24
-        and len(stem_parts[1]) == 12
-        and all(
-            character in "0123456789abcdef"
-            for character in "".join(stem_parts)
-        )
-    )
     return (
         path.name == filename
-        and (stable_stem or legacy_stem)
+        and len(stem) == 24
+        and all(character in "0123456789abcdef" for character in stem)
         and path.suffix.lower() in FORMAT_EXTENSIONS.values()
     )
 
@@ -419,9 +402,6 @@ def deployed_filename(
         ):
             return filename
         return None
-    legacy_prefix = f"{legacy_image_stem(event_url)}-"
-    if filename_stem.startswith(legacy_prefix):
-        return filename
     return None
 
 
@@ -531,32 +511,22 @@ def cache_event_images(args: argparse.Namespace) -> dict[str, int]:
         if entry is None:
             if deployed_events is None:
                 deployed_events = load_deployed_events(pages_base_url, args.timeout)
-            deployed_source_filename = deployed_filename(
+            filename = deployed_filename(
                 deployed_events.get(uid, {}), uid, event_url, pages_base_url
             )
             try:
-                if deployed_source_filename is None:
+                if filename is None:
                     raise ArchiveError("deployed event image was not found")
-                deployed_source_path = cache_assets / deployed_source_filename
-                if not deployed_source_path.is_file():
-                    deployed_url = (
-                        f"{pages_base_url}/assets/events/"
-                        f"{deployed_source_filename}"
-                    )
+                cached_path = cache_assets / filename
+                if not cached_path.is_file():
+                    deployed_url = f"{pages_base_url}/assets/events/{filename}"
                     deployed_image, _ = request_bytes(
                         deployed_url,
                         MAX_IMAGE_BYTES,
                         "deployed event image",
                         args.timeout,
                     )
-                    deployed_source_path.write_bytes(deployed_image)
-                filename = (
-                    f"{image_stem(uid)}"
-                    f"{Path(deployed_source_filename).suffix.lower()}"
-                )
-                cached_path = cache_assets / filename
-                if cached_path != deployed_source_path:
-                    shutil.copy2(deployed_source_path, cached_path)
+                    cached_path.write_bytes(deployed_image)
                 entry = {
                     "event_url": event_url,
                     "filename": filename,
