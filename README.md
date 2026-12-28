@@ -107,3 +107,17 @@ python3 scripts/cache_event_images.py \
 ```bash
 python3 -m unittest discover -s tests
 ```
+
+## ライセンス
+
+プログラムと設定（`scripts/`、`tests/`、`.github/`、`archive.yaml` など）とこの README は、
+[Apache License 2.0](LICENSE) で公開しています。
+
+次のものはライセンスの対象外です。権利は、各イベントの主催者やコミュニティなど、
+それぞれの権利者にあります。
+
+- `content/`: イベントとコミュニティの情報（説明文など）
+- `public/assets/`: コミュニティのロゴなどの画像
+- 生成して公開する `index.json` に含まれる上記の情報と、`event_url` などから取得したイベント画像
+
+ほかの地域で使う場合は、`content/` と `public/assets/` を自分の地域のものに入れ替えてください。
